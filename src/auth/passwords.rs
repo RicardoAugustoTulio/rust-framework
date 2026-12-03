@@ -1,3 +1,8 @@
+//! Password resets: [`Passwords`], the email it sends, and the migration of the `database` token
+//! store's table.
+
+mod store;
+
 use crate::session::SessionInternals as _;
 use std::fmt;
 use std::future::Future;
@@ -8,10 +13,8 @@ use axum::extract::FromRequestParts;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::request::Parts;
-use serde::{Deserialize, Serialize};
 
 use super::{Authenticatable, Provider, Registry};
-use crate::cache::{CacheManager, Repository};
 use crate::crypt::{Encrypter, hmac};
 use crate::error::{Error, Result};
 use crate::hash::{self, Password};
@@ -23,11 +26,24 @@ use crate::task;
 use crate::validation::InvalidInput;
 use crate::view::{data, view};
 
-/// How long a reset link works.
-const LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub(crate) use self::store::validate;
+use self::store::{Record, Tokens};
 
-/// How long after a link is sent that another request for a link does nothing.
-const RESEND_WINDOW: Duration = Duration::from_secs(60);
+/// Define a migration's `migrate` function to create the `password_reset_tokens` table that the
+/// `database` token store uses.
+///
+/// Put the macro alone in a migration file. The table follows Laravel's schema: `email` is the primary
+/// key, `token` holds the token's HMAC, and `created_at` is when it was made. To change the table,
+/// replace the macro with the migration the
+/// [passwords guide](https://github.com/laravel/rust-framework/blob/0.x/docs/passwords.md#the-database-store)
+/// shows, then edit it.
+///
+/// ```
+/// // database/migrations/0001_01_01_000003_create_password_reset_tokens_table.rs
+/// laravel::auth::passwords::table!();
+/// ```
+#[cfg(feature = "database")]
+pub use laravel_rust_database_macros::password_reset_table as table;
 
 /// The least time that sending a link or resetting a password takes, so that how long it takes
 /// doesn't reveal whether the account exists.
@@ -78,30 +94,29 @@ const INVALID: &str = "This password reset token is invalid.";
 /// }
 /// ```
 ///
-/// The cache's default store keeps the tokens as keyed hashes. A link works once, for up to 60
-/// minutes, and a new link replaces the old one. Every server must share the store, so the
-/// `memory` store doesn't work behind a load balancer, and the `discard` store doesn't work at
-/// all. Clearing the cache deletes every outstanding token.
+/// The default cache store keeps the tokens as keyed hashes, unless
+/// [`config().passwords`](crate::config::passwords::Passwords) selects another cache store or the
+/// `database` store. A link works once, for up to 60 minutes by default, and a new link replaces
+/// the old one. Every server must share the store, so the `memory` cache store doesn't work behind a
+/// load balancer, and the `discard` store doesn't work at all. Clearing the cache deletes every
+/// outstanding token from a cache store.
+///
+/// The `database` store keeps each token in a `password_reset_tokens` row with Laravel's columns.
+/// Its `token` column holds the keyed hash, not a bcrypt hash, so rows that Laravel's PHP broker
+/// wrote aren't valid tokens, and the users they belong to need new links.
 ///
 /// The hashes are keyed with `APP_KEY`. Tokens created before you rotate the key keep working
 /// while the old key is in `APP_PREVIOUS_KEYS`. The reset page's path holds the token, so the
 /// request log records a token that works until it's used or expires.
 pub struct Passwords<U: Authenticatable> {
     provider: Arc<dyn Provider<U>>,
-    cache: Repository,
+    tokens: Tokens,
+    /// How long after a link is sent that another request for a link does nothing.
+    throttle: Duration,
     encrypter: Encrypter,
     session: Option<Session>,
     /// The handler marked `#[laravel::auth::page(reset_password)]`, which reset links open.
     reset_page: Option<HandlerId>,
-}
-
-/// A token's cache entry, which expires after [`LIFETIME`].
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    /// The token's HMAC, keyed with the application key, in hex.
-    hash: String,
-    /// When the token was made, in milliseconds since the Unix epoch, for the resend window.
-    created: u128,
 }
 
 impl<U: Authenticatable> fmt::Debug for Passwords<U> {
@@ -118,12 +133,14 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Passwords<U> {
         let registry = services.resolve::<Registry>().await?;
         let definition = registry.definition::<U>()?;
         let provider = (definition.provider)(services.clone()).await?;
-        let cache = services.resolve::<CacheManager>().await?.default_store()?;
+        let config = crate::config::config_of(&parts.extensions);
+        let tokens = Tokens::open(&services, &config.passwords).await?;
         let encrypter = crate::crypt::of_request(&parts.extensions)?;
 
         Ok(Self {
             provider,
-            cache,
+            tokens,
+            throttle: config.passwords.throttle.into(),
             encrypter,
             session: parts.extensions.get::<Session>().cloned(),
             reset_page: registry.pages.reset_password.map(|page| page.handler),
@@ -141,7 +158,7 @@ impl<U: Authenticatable> Passwords<U> {
     /// queue keeps the email encrypted, and the response doesn't wait for the mail provider.
     ///
     /// It does nothing when the provider's [`find_for_login`](super::UserProvider::find_for_login)
-    /// doesn't find the user, or when the user was sent a link in the last 60 seconds. It returns
+    /// doesn't find the user, or when the user was sent a link in the last 60 seconds by default. It returns
     /// the same result in every case and takes at least 200 milliseconds, so neither the response
     /// nor how long it takes reveals who has an account. A new link replaces the user's previous
     /// link, so only the newest link works.
@@ -201,24 +218,30 @@ impl<U: Authenticatable> Passwords<U> {
             let Some(user) = self.provider.find_for_login(email).await? else {
                 return Ok(());
             };
-            let key = self.key(&user)?;
+            let id = Self::id(&user)?;
             let now = now();
 
-            if let Some(entry) = self.cache.get::<Entry>(&key).await?
-                && now.saturating_sub(entry.created) < RESEND_WINDOW.as_millis()
+            if let Some(record) = self.tokens.get(&id, email).await?
+                && now.saturating_sub(record.created) < self.throttle.as_millis()
             {
                 return Ok(());
             }
 
             let token = token()?;
-            let entry = Entry {
-                hash: hmac::sign(self.encrypter.key(), [signed_value(&token, email)]),
-                created: now,
-            };
-            self.cache.put(&key, entry, LIFETIME).await?;
+            let hash = hmac::sign(self.encrypter.key(), [signed_value(&token, email)]);
+            self.tokens
+                .put(
+                    &id,
+                    email,
+                    Record {
+                        hash: hash.clone(),
+                        created: now,
+                    },
+                )
+                .await?;
 
             if let Err(error) = send(user, token).await {
-                if let Err(forget) = self.cache.forget(&key).await {
+                if let Err(forget) = self.tokens.forget(&id, email, &hash).await {
                     crate::foundation::telemetry::logging(
                         &forget,
                         || tracing::warn!(error = %forget, "deleting the unsent password reset token failed"),
@@ -234,7 +257,7 @@ impl<U: Authenticatable> Passwords<U> {
 
     /// Returns the user who logs in as `email`, if `token` is their current reset token and was
     /// sent for `email`. Returns `None` when the provider doesn't find the user, or when the token
-    /// is wrong, used, replaced, older than 60 minutes, or was sent for another email.
+    /// is wrong, used, replaced, older than the configured expiry (60 minutes by default), or was sent for another email.
     ///
     /// `validate` doesn't use up the token. Use it when you want to decide what a failed reset
     /// does yourself, such as showing an expired-link page before the user types a new password.
@@ -243,14 +266,19 @@ impl<U: Authenticatable> Passwords<U> {
     ///
     /// Fails when the provider or the cache fails.
     pub async fn validate(&self, email: &str, token: &str) -> Result<Option<U>> {
+        Ok(self.check(email, token).await?.map(|(user, _)| user))
+    }
+
+    /// The user and the stored hash, when `token` is the user's current token for `email`.
+    async fn check(&self, email: &str, token: &str) -> Result<Option<(U, String)>> {
         let Some(user) = self.provider.find_for_login(email).await? else {
             return Ok(None);
         };
-        let Some(entry) = self.cache.get::<Entry>(&self.key(&user)?).await? else {
+        let Some(record) = self.tokens.get(&Self::id(&user)?, email).await? else {
             return Ok(None);
         };
 
-        Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some(user))
+        Ok(super::signed(&self.encrypter, &signed_value(token, email), &record.hash).then_some((user, record.hash)))
     }
 
     /// Resets the password of the user who logs in as `email`, if `token` is their current reset
@@ -280,13 +308,13 @@ impl<U: Authenticatable> Passwords<U> {
     /// user needs a new link.
     pub async fn reset(&self, email: &str, token: &str, password: &Password) -> Result<U> {
         task::timebox(MINIMUM_DURATION, async {
-            let Some(user) = self.validate(email, token).await? else {
+            let Some((user, stored)) = self.check(email, token).await? else {
                 return Err(invalid());
             };
             let hash = hash::make(password).await?;
 
             // Of the requests that checked the token, only the one that deletes it goes on...
-            if !self.cache.forget(&self.key(&user)?).await? {
+            if !self.tokens.forget(&Self::id(&user)?, email, &stored).await? {
                 return Err(invalid());
             }
 
@@ -302,9 +330,8 @@ impl<U: Authenticatable> Passwords<U> {
         .await
     }
 
-    /// The cache key of the user's reset token.
-    fn key(&self, user: &U) -> Result<String> {
-        Ok(format!("password_reset:web:{}", super::id_string(&user.auth_id())?))
+    fn id(user: &U) -> Result<String> {
+        super::id_string(&user.auth_id())
     }
 }
 
@@ -325,7 +352,11 @@ pub struct ResetPasswordEmail {
 
 impl Mailable for ResetPasswordEmail {
     fn build(&self) -> Result<Message> {
-        let minutes = LIFETIME.as_secs() / 60;
+        let minutes = crate::config::config_of(&http::Extensions::new())
+            .passwords
+            .expire
+            .as_secs()
+            .div_ceil(60);
 
         Ok(Message::new()
             .subject("Reset your password")
