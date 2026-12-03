@@ -1286,6 +1286,31 @@ async fn unknown_emails_get_the_same_response_and_no_link() {
 }
 
 #[tokio::test]
+async fn reset_requests_take_the_minimum_whether_or_not_the_account_exists() {
+    let (app, _) = with_taylor().await;
+    let mail = app.scope(async || mail::fake()).await;
+    let minimum = Duration::from_millis(200);
+
+    for email in ["nobody@example.com", "taylor@example.com"] {
+        let started = Instant::now();
+        app.post("/forgot-password")
+            .form(json!({ "email": email }))
+            .await
+            .assert_redirect()
+            .assert_session_missing("errors");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= minimum, "sending a link to {email} took {elapsed:?}");
+
+        let started = Instant::now();
+        let failed = reset(&app, "not-the-token", email, "new-password").await;
+        let elapsed = started.elapsed();
+        assert_eq!(reset_error(&failed).as_deref(), Some(INVALID_TOKEN));
+        assert!(elapsed >= minimum, "a wrong token for {email} failed in {elapsed:?}");
+    }
+    mail.assert_queued_times::<ResetPasswordEmail>(1);
+}
+
+#[tokio::test]
 async fn a_new_link_waits_a_minute_and_replaces_the_old_one() {
     let (app, _) = with_taylor().await;
     app.travel_to("2026-10-12T12:00:00.9Z".parse::<Timestamp>().unwrap());

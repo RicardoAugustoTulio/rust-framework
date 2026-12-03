@@ -144,7 +144,7 @@ pub async fn store(Valid(form): Valid<LoginLinkRequest>) -> laravel::Result<Redi
 }
 ```
 
-The minimum starts when you call `timebox`, and a future that takes longer returns as soon as it finishes.
+The minimum starts when you call `timebox`, and a future that takes longer returns as soon as it finishes. [Password resets](passwords.md#sending-reset-links) already take at least 200 milliseconds this way.
 
 To pause execution without blocking the thread (for example, between rate-limited API calls), await `task::sleep`. Other requests continue running while the task sleeps:
 
